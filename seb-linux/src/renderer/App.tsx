@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PluginDotEvent, ShellAction, ShellState } from "../shared/types";
-import { Toolbar, type ToolbarDotState } from "./components/Toolbar";
+import type { ShellAction, ShellState } from "../shared/types";
+import { Toolbar } from "./components/Toolbar";
 import { JoinCard } from "./components/JoinCard";
 import { Taskbar } from "./components/Taskbar";
 import { QuitModal } from "./components/QuitModal";
+import { LockOverlay } from "./components/LockOverlay";
 
 const DEFAULT_STATE: ShellState = {
   examActive: false,
@@ -17,17 +18,19 @@ const DEFAULT_STATE: ShellState = {
   allowQuit: true,
   requiresQuitPassword: false,
   quitEnabled: true,
+  allowReload: true,
+  showReloadButton: true,
+  allowBackForward: false,
+  lockState: null,
 };
 
 export default function App() {
   const [shellState, setShellState] = useState<ShellState>(DEFAULT_STATE);
   const [initError, setInitError] = useState<string | null>(null);
   const [quitModalOpen, setQuitModalOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [pluginDot, setPluginDot] = useState<ToolbarDotState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const dotTimerRef = useRef<number | null>(null);
-  const dotSeqRef = useRef(0);
 
   const showToast = useCallback((message: string) => {
     if (toastTimerRef.current !== null) {
@@ -40,22 +43,9 @@ export default function App() {
     }, 2800);
   }, []);
 
-  const triggerPluginDot = useCallback((event: PluginDotEvent) => {
-    if (dotTimerRef.current !== null) {
-      window.clearTimeout(dotTimerRef.current);
-    }
-    const durationMs = event.durationMs > 0 ? event.durationMs : 2000;
-    dotSeqRef.current += 1;
-    setPluginDot({
-      key: dotSeqRef.current,
-      color: event.color || "#1e90ff",
-      durationMs,
-    });
-    dotTimerRef.current = window.setTimeout(() => {
-      setPluginDot(null);
-      dotTimerRef.current = null;
-    }, durationMs);
-  }, []);
+  useEffect(() => {
+    void window.sebAPI.setOverlayVisible(quitModalOpen || menuOpen);
+  }, [quitModalOpen, menuOpen]);
 
   useEffect(() => {
     const unsubscribeState = window.sebAPI.onShellState((next) => {
@@ -65,8 +55,12 @@ export default function App() {
       }
     });
 
-    const unsubscribePluginDot = window.sebAPI.onPluginDot((event) => {
-      triggerPluginDot(event);
+    const unsubscribeToast = window.sebAPI.onToast((message) => {
+      showToast(message);
+    });
+
+    const unsubscribeQuitConfirm = window.sebAPI.onRequestQuitConfirm(() => {
+      setQuitModalOpen(true);
     });
 
     window.sebAPI
@@ -81,15 +75,13 @@ export default function App() {
 
     return () => {
       unsubscribeState();
-      unsubscribePluginDot();
+      unsubscribeToast();
+      unsubscribeQuitConfirm();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
-      if (dotTimerRef.current !== null) {
-        window.clearTimeout(dotTimerRef.current);
-      }
     };
-  }, [triggerPluginDot]);
+  }, [showToast]);
 
   const handleShellAction = useCallback(
     async (action: ShellAction) => {
@@ -133,9 +125,11 @@ export default function App() {
       <Toolbar
         examActive={shellState.examActive}
         isLoading={shellState.isLoading}
-        pluginDot={pluginDot}
+        allowReload={shellState.allowReload}
+        showReloadButton={shellState.showReloadButton}
         onAction={(action) => void handleShellAction(action)}
         onQuit={() => void handleQuit()}
+        onMenuOpenChange={setMenuOpen}
       />
 
       <main className="relative overflow-hidden bg-white">
@@ -153,6 +147,14 @@ export default function App() {
             externalError={initError}
             onJoin={(payload) => window.sebAPI.submitJoinExam(payload)}
             onImport={() => window.sebAPI.importSebConfig()}
+          />
+        )}
+
+        {shellState.examActive && shellState.lockState && (
+          <LockOverlay
+            lockState={shellState.lockState}
+            onReturnToExam={() => window.sebAPI.returnToExam()}
+            onUnlockServerLock={(pw) => window.sebAPI.unlockServerLock(pw)}
           />
         )}
       </main>

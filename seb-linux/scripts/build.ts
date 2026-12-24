@@ -35,19 +35,19 @@ export async function buildMainAndPreload(): Promise<void> {
     throw new Error("Failed to build Electron preload script");
   }
 
-  const cursorPreloadResult = await Bun.build({
-    entrypoints: [path.join(rootDir, "src/preload/cursor.ts")],
+  const spoofPreloadResult = await Bun.build({
+    entrypoints: [path.join(rootDir, "src/preload/spoof.ts")],
     outdir: outElectronDir,
-    naming: "cursorPreload.js",
+    naming: "spoofPreload.js",
     target: "node",
     format: "cjs",
     external: ["electron"],
     sourcemap: "linked",
   });
 
-  if (!cursorPreloadResult.success) {
-    for (const log of cursorPreloadResult.logs) console.error(log);
-    throw new Error("Failed to build Electron cursor preload script");
+  if (!spoofPreloadResult.success) {
+    for (const log of spoofPreloadResult.logs) console.error(log);
+    throw new Error("Failed to build Electron Windows spoof preload script");
   }
 }
 

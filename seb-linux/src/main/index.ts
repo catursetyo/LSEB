@@ -1,28 +1,43 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
-  nativeImage,
+  Menu,
+  screen,
   WebContentsView,
   type Session,
   type WebContents,
 } from "electron";
 import crypto from "crypto";
 import fs from "fs";
-import os from "os";
 import path from "path";
 import { SebSession } from "./session";
 import { SebServerClient, type SebExamRecord, type ServerInstruction } from "./serverClient";
 import * as configParser from "./configParser";
 import * as appState from "./appState";
-import { compositeBgra, scaleAndClampRect } from "./screenshot";
-import { PluginManager } from "./pluginManager";
-import { OverlayManager } from "./overlayManager";
+import {
+  checkDisplayViolation,
+  isUrlAllowed,
+  matchesQuitUrl,
+  shouldBlockInputEvent,
+  type DisplayViolation,
+  type InputLockdownPolicy,
+} from "./lockdown";
+import {
+  SPOOF_OS_NAME,
+  SPOOF_SEB_VERSION,
+  SPOOF_SEC_CH_UA,
+  SPOOF_SEC_CH_UA_MOBILE,
+  SPOOF_SEC_CH_UA_PLATFORM,
+  SPOOF_UA,
+} from "../shared/windowsSpoof";
 import type {
   ActionResult,
   JoinExamPayload,
-  PluginRect,
+  LockOverlayState,
   ShellAction,
   ShellState,
 } from "../shared/types";
@@ -35,15 +50,33 @@ if (process.platform === "linux" && process.env.SEB_ENABLE_HW_ACCEL !== "1") {
   app.disableHardwareAcceleration();
 }
 
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
 let mainWindow: BrowserWindow | null = null;
 let examView: WebContentsView | null = null;
-let sebHeadersInstalled = false;
-let sebHeaderSession: Session | null = null;
+let sebSessionHooksInstalled = false;
+let sebHookedSession: Session | null = null;
 let sebServerClient: SebServerClient | null = null;
 let sebServerPingTimer: ReturnType<typeof setInterval> | null = null;
 let initialJoinUrl: string | null = null;
 let pendingStartupTarget: { url: string; isLocalFile: boolean } | null = null;
 let shellLoaded = false;
+
+// Lockdown runtime state
+let lockdownActive = false;
+let authorizedQuit = false;
+let rendererOverlayVisible = false;
+let pendingQuitUrlConfirm = false;
+let focusLost = false;
+let serverLockMessage: string | null = null;
+let activeDisplayViolation: DisplayViolation | null = null;
+let displayBlockers: BrowserWindow[] = [];
+let displayListenersAttached = false;
+let blurCheckTimer: ReturnType<typeof setTimeout> | null = null;
+let blurOverlayTimer: ReturnType<typeof setTimeout> | null = null;
 
 // SEB-Server instruction-confirm IDs queued for the next ping.
 const pendingInstructionConfirms: string[] = [];
@@ -52,12 +85,8 @@ const SEB_REQUEST_HASH = "X-SafeExamBrowser-RequestHash";
 const SEB_CONFIG_KEY_HASH = "X-SafeExamBrowser-ConfigKeyHash";
 
 // Windows client spoof on Linux: exam servers allow-list SEB by OS/version and
-// read the browser UA; Linux clients get rejected.
+// read the browser UA / client hints; Linux clients get rejected.
 const SHOULD_SPOOF_WINDOWS_UA = process.platform === "linux";
-const SPOOF_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 SEB/3.6.0.517";
-const SPOOF_OS_NAME = "Windows 10 Pro";
-const SPOOF_SEB_VERSION = "3.6.0.517";
 const ENCRYPTED_SEB_PREFIXES = configParser.ENCRYPTED_BLOCK_PREFIXES;
 const SHELL_TOOLBAR_HEIGHT = 42;
 const SHELL_TASKBAR_HEIGHT = 40;
@@ -67,35 +96,346 @@ const INSTRUCTION_QUIT = "SEB_QUIT";
 const INSTRUCTION_LOCK_SCREEN = "SEB_FORCE_LOCK_SCREEN";
 const INSTRUCTION_NOTIFICATION_CONFIRM = "NOTIFICATION_CONFIRM";
 
-function installSebHeaders(webContents: WebContents): void {
-  if (!webContents || !webContents.session) return;
-  if (sebHeadersInstalled && sebHeaderSession === webContents.session) return;
+function currentInputPolicy(): InputLockdownPolicy {
+  const session = appState.getSession();
+  return {
+    examActive: lockdownActive,
+    allowReload: session ? session.browserWindowAllowReload : true,
+    allowBackForward: session ? session.allowBrowsingBackForward : false,
+    allowPrint: session ? session.allowPrint : false,
+    enablePrintScreen: session ? session.enablePrintScreen : false,
+    clipboardPolicy: session ? session.clipboardPolicy : "isolated",
+  };
+}
 
-  webContents.session.webRequest.onBeforeSendHeaders(
-    { urls: ["*://*/*"] },
-    (details, callback) => {
-      const sebSession = appState.getSession();
-      if (sebSession) {
-        const url = details.url;
-        const rh = sebSession.getHeaderRequestHash(url);
-        const ck = sebSession.getHeaderConfigKeyHash(url);
-        if (rh) details.requestHeaders[SEB_REQUEST_HASH] = rh;
-        if (ck) details.requestHeaders[SEB_CONFIG_KEY_HASH] = ck;
-        if (sebSession.userAgent) {
-          details.requestHeaders["User-Agent"] = sebSession.userAgent;
-        } else if (SHOULD_SPOOF_WINDOWS_UA) {
-          details.requestHeaders["User-Agent"] = SPOOF_UA;
-        }
-        if (SHOULD_SPOOF_WINDOWS_UA) {
-          details.requestHeaders["Sec-CH-UA-Platform"] = '"Windows"';
-        }
+function attachWebContentsSecurity(webContents: WebContents): void {
+  webContents.on("before-input-event", (event, input) => {
+    if (shouldBlockInputEvent(input, currentInputPolicy())) {
+      event.preventDefault();
+    }
+  });
+
+  webContents.on("context-menu", (event) => {
+    event.preventDefault();
+  });
+
+  webContents.on("devtools-opened", () => {
+    webContents.closeDevTools();
+  });
+}
+
+function sendToast(message: string): void {
+  if (!shellLoaded || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.webContents || mainWindow.webContents.isDestroyed()) return;
+  mainWindow.webContents.send("shell-toast", message);
+}
+
+function computeActiveLockOverlay(): LockOverlayState | null {
+  if (serverLockMessage !== null) {
+    const session = appState.getSession();
+    return {
+      kind: "server-lock",
+      title: "Session Locked by Exam Server",
+      message: serverLockMessage,
+      requiresPasswordUnlock: !!(session?.quitPassword && session.quitPassword.length > 0),
+    };
+  }
+
+  if (activeDisplayViolation) {
+    return {
+      kind: "display-violation",
+      title: "Multiple Displays Detected",
+      message: `Detected ${activeDisplayViolation.count} displays (maximum allowed: ${activeDisplayViolation.maxAllowed}). Disconnect external display(s) to continue the exam.`,
+    };
+  }
+
+  if (focusLost) {
+    return {
+      kind: "focus-lost",
+      title: "Exam Window Focus Lost",
+      message:
+        "Switching away from Safe Exam Browser is not permitted during an exam. Return to the exam window to continue.",
+      canReturnToExam: true,
+    };
+  }
+
+  return null;
+}
+
+function syncExamViewVisibility(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || !examView) return;
+
+  const shouldHide = rendererOverlayVisible || computeActiveLockOverlay() !== null;
+  const attached = mainWindow.contentView.children.includes(examView);
+
+  if (shouldHide) {
+    if (attached) {
+      try {
+        mainWindow.contentView.removeChildView(examView);
+      } catch {
+        // Ignore stale detach attempts during teardown.
       }
-      callback({ requestHeaders: details.requestHeaders });
-    },
-  );
+    }
+  } else {
+    if (!attached) {
+      mainWindow.contentView.addChildView(examView);
+    }
+    updateExamViewBounds();
+  }
+}
 
-  sebHeadersInstalled = true;
-  sebHeaderSession = webContents.session;
+function destroyDisplayBlockers(): void {
+  const existing = displayBlockers;
+  displayBlockers = [];
+  for (const win of existing) {
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  }
+}
+
+function syncDisplayBlockers(violation: DisplayViolation | null): void {
+  destroyDisplayBlockers();
+  if (!violation || !lockdownActive || authorizedQuit) return;
+
+  const blockerHtml =
+    "data:text/html;charset=utf-8," +
+    encodeURIComponent(
+      `<!DOCTYPE html><html><body style="margin:0;height:100vh;background:#0a0a0a;color:#e5e5e5;display:grid;place-items:center;font-family:sans-serif;user-select:none;text-align:center;padding:32px;"><div><h2 style="margin:0 0 12px;font-size:24px;">Display Blocked by Safe Exam Browser</h2><p style="margin:0;color:#a3a3a3;">Disconnect external display(s) to continue the exam.</p></div></body></html>`,
+    );
+
+  for (const disp of violation.extraDisplays) {
+    const blocker = new BrowserWindow({
+      x: disp.bounds.x,
+      y: disp.bounds.y,
+      width: disp.bounds.width,
+      height: disp.bounds.height,
+      frame: false,
+      fullscreen: true,
+      kiosk: true,
+      alwaysOnTop: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      closable: false,
+      focusable: false,
+      skipTaskbar: true,
+      backgroundColor: "#0a0a0a",
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        devTools: false,
+      },
+    });
+    blocker.setAlwaysOnTop(true, "screen-saver");
+    blocker.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    blocker.setContentProtection(true);
+    blocker.setMenuBarVisibility(false);
+    blocker.on("close", (e) => {
+      if (!authorizedQuit && activeDisplayViolation) {
+        e.preventDefault();
+      }
+    });
+    blocker.loadURL(blockerHtml).catch(() => {});
+    displayBlockers.push(blocker);
+  }
+}
+
+function evaluateDisplays(): void {
+  if (!lockdownActive) return;
+  const session = appState.getSession();
+  const maxDisplays = session ? session.allowedDisplaysMaxNumber : 1;
+  const allowMirroring = session ? session.allowDisplayMirroring : false;
+  const displays = screen.getAllDisplays().map((d) => ({
+    id: d.id,
+    bounds: d.bounds,
+  }));
+  const primary = screen.getPrimaryDisplay();
+  const violation = checkDisplayViolation(displays, primary.id, maxDisplays, allowMirroring);
+
+  const changed =
+    (violation === null) !== (activeDisplayViolation === null) ||
+    violation?.count !== activeDisplayViolation?.count;
+
+  activeDisplayViolation = violation;
+  if (changed) {
+    syncDisplayBlockers(violation);
+    syncExamViewVisibility();
+    sendShellState();
+  }
+}
+
+function clearBlurTimers(): void {
+  if (blurCheckTimer) {
+    clearTimeout(blurCheckTimer);
+    blurCheckTimer = null;
+  }
+  if (blurOverlayTimer) {
+    clearTimeout(blurOverlayTimer);
+    blurOverlayTimer = null;
+  }
+}
+
+function reassertKioskWindow(): void {
+  if (!lockdownActive || authorizedQuit || !mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.setKiosk(true);
+  mainWindow.setFullScreen(true);
+  mainWindow.setAlwaysOnTop(true, "screen-saver");
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  mainWindow.moveTop();
+  mainWindow.focus();
+}
+
+function registerLockdownShortcuts(session: SebSession): void {
+  globalShortcut.unregisterAll();
+  const combos = [
+    "Alt+Tab",
+    "Alt+F4",
+    "Alt+Escape",
+    "Super+Tab",
+    "F12",
+    "CommandOrControl+Shift+I",
+    "CommandOrControl+Shift+J",
+    "CommandOrControl+Shift+C",
+  ];
+  if (!session.enablePrintScreen) {
+    combos.push("PrintScreen");
+  }
+  for (const combo of combos) {
+    try {
+      globalShortcut.register(combo, () => {
+        reassertKioskWindow();
+      });
+    } catch {
+      // Wayland compositors or WMs may refuse global grabs; enforced via window events as fallback.
+    }
+  }
+}
+
+function engageExamLockdown(session: SebSession): void {
+  lockdownActive = true;
+  focusLost = false;
+
+  if (session.clipboardPolicy !== "allow") {
+    clipboard.clear();
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setMinimizable(false);
+    mainWindow.setMaximizable(false);
+    mainWindow.setResizable(false);
+    mainWindow.setClosable(false);
+    mainWindow.setContentProtection(!session.allowScreenSharing && !session.enablePrintScreen);
+    reassertKioskWindow();
+  }
+
+  registerLockdownShortcuts(session);
+
+  if (!displayListenersAttached) {
+    displayListenersAttached = true;
+    screen.on("display-added", evaluateDisplays);
+    screen.on("display-removed", evaluateDisplays);
+    screen.on("display-metrics-changed", evaluateDisplays);
+  }
+  evaluateDisplays();
+}
+
+function releaseExamLockdown(): void {
+  clearBlurTimers();
+  const session = appState.getSession();
+  if (lockdownActive && session && session.clipboardPolicy !== "allow") {
+    clipboard.clear();
+  }
+  lockdownActive = false;
+  focusLost = false;
+  activeDisplayViolation = null;
+  serverLockMessage = null;
+  globalShortcut.unregisterAll();
+  destroyDisplayBlockers();
+  if (displayListenersAttached) {
+    displayListenersAttached = false;
+    screen.removeListener("display-added", evaluateDisplays);
+    screen.removeListener("display-removed", evaluateDisplays);
+    screen.removeListener("display-metrics-changed", evaluateDisplays);
+  }
+}
+
+function authorizedQuitApp(): void {
+  authorizedQuit = true;
+  releaseExamLockdown();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setClosable(true);
+    mainWindow.setKiosk(false);
+    mainWindow.setAlwaysOnTop(false);
+  }
+  app.quit();
+}
+
+function installSebSessionHooks(webContents: WebContents): void {
+  if (!webContents || !webContents.session) return;
+  if (sebSessionHooksInstalled && sebHookedSession === webContents.session) return;
+
+  const ses = webContents.session;
+
+  ses.webRequest.onBeforeSendHeaders({ urls: ["*://*/*"] }, (details, callback) => {
+    const sebSession = appState.getSession();
+    if (sebSession) {
+      const url = details.url;
+      const rh = sebSession.getHeaderRequestHash(url);
+      const ck = sebSession.getHeaderConfigKeyHash(url);
+      if (rh) details.requestHeaders[SEB_REQUEST_HASH] = rh;
+      if (ck) details.requestHeaders[SEB_CONFIG_KEY_HASH] = ck;
+      if (sebSession.userAgent) {
+        details.requestHeaders["User-Agent"] = sebSession.userAgent;
+      } else if (SHOULD_SPOOF_WINDOWS_UA) {
+        details.requestHeaders["User-Agent"] = SPOOF_UA;
+      }
+      if (SHOULD_SPOOF_WINDOWS_UA) {
+        details.requestHeaders["Sec-CH-UA"] = SPOOF_SEC_CH_UA;
+        details.requestHeaders["Sec-CH-UA-Platform"] = SPOOF_SEC_CH_UA_PLATFORM;
+        details.requestHeaders["Sec-CH-UA-Mobile"] = SPOOF_SEC_CH_UA_MOBILE;
+      }
+    }
+    callback({ requestHeaders: details.requestHeaders });
+  });
+
+  ses.webRequest.onBeforeRequest({ urls: ["*://*/*"] }, (details, callback) => {
+    const sebSession = appState.getSession();
+    const examWc = getExamWebContents();
+    if (
+      sebSession &&
+      sebSession.urlFilterEnable &&
+      sebSession.urlFilterRules.length > 0 &&
+      examWc &&
+      details.webContentsId === examWc.id
+    ) {
+      const shouldCheck =
+        details.resourceType === "mainFrame" || sebSession.urlFilterEnableContentFilter;
+      if (shouldCheck && !isUrlAllowed(details.url, sebSession.urlFilterRules, sebSession.quitUrl)) {
+        if (details.resourceType === "mainFrame") {
+          sendToast("Navigation blocked by exam URL filter.");
+        }
+        callback({ cancel: true });
+        return;
+      }
+    }
+    callback({ cancel: false });
+  });
+
+  ses.on("will-download", (_event, item) => {
+    const sebSession = appState.getSession();
+    if (sebSession && !sebSession.allowDownloads) {
+      item.cancel();
+      sendToast("Downloads are disabled by the exam settings.");
+    }
+  });
+
+  sebSessionHooksInstalled = true;
+  sebHookedSession = ses;
 }
 
 function createMainWindow(): void {
@@ -105,7 +445,7 @@ function createMainWindow(): void {
     width: 1280,
     height: 800,
     backgroundColor: "#f0f0f0",
-    fullscreen: process.env.SEB_WINDOWED !== "1",
+    fullscreen: true,
     frame: false,
     kiosk: false,
     show: false,
@@ -114,11 +454,13 @@ function createMainWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      devTools: false,
     },
     title: "Safe Exam Browser",
   });
 
   mainWindow.setMenuBarVisibility(false);
+  attachWebContentsSecurity(mainWindow.webContents);
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (devServerUrl) {
@@ -137,8 +479,6 @@ function createMainWindow(): void {
     }
   });
 
-  pluginManager?.attachWebContents(mainWindow.webContents);
-
   mainWindow.webContents.on("did-finish-load", () => {
     shellLoaded = true;
     sendShellState();
@@ -154,13 +494,72 @@ function createMainWindow(): void {
 
   mainWindow.on("resize", updateExamViewBounds);
   mainWindow.on("enter-full-screen", updateExamViewBounds);
-  mainWindow.on("leave-full-screen", updateExamViewBounds);
-  mainWindow.on("close", () => {
+  mainWindow.on("leave-full-screen", () => {
+    if (lockdownActive && !authorizedQuit) {
+      reassertKioskWindow();
+    }
+    updateExamViewBounds();
+  });
+  mainWindow.on("minimize", () => {
+    if (lockdownActive && !authorizedQuit) {
+      reassertKioskWindow();
+    }
+  });
+  mainWindow.on("hide", () => {
+    if (lockdownActive && !authorizedQuit) {
+      reassertKioskWindow();
+    }
+  });
+  mainWindow.on("unmaximize", () => {
+    if (lockdownActive && !authorizedQuit) {
+      reassertKioskWindow();
+    }
+  });
+
+  mainWindow.on("blur", () => {
+    if (!lockdownActive || authorizedQuit) return;
+    clearBlurTimers();
+    blurCheckTimer = setTimeout(() => {
+      if (!lockdownActive || authorizedQuit || !mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isFocused()) return;
+
+      const session = appState.getSession();
+      if (session && session.clipboardPolicy !== "allow") {
+        clipboard.clear();
+      }
+      reassertKioskWindow();
+
+      blurOverlayTimer = setTimeout(() => {
+        if (!lockdownActive || authorizedQuit || !mainWindow || mainWindow.isDestroyed()) return;
+        if (!mainWindow.isFocused() && !focusLost) {
+          focusLost = true;
+          syncExamViewVisibility();
+          sendShellState();
+        }
+      }, 120);
+    }, 80);
+  });
+
+  mainWindow.on("focus", () => {
+    clearBlurTimers();
+    if (focusLost) {
+      focusLost = false;
+      reassertKioskWindow();
+      syncExamViewVisibility();
+      sendShellState();
+    }
+  });
+
+  mainWindow.on("close", (event) => {
+    if (lockdownActive && !authorizedQuit) {
+      event.preventDefault();
+      return;
+    }
     shellLoaded = false;
-    overlayManager?.clear();
-    overlayManager?.clearMarkers();
+    releaseExamLockdown();
     disposeExamView();
   });
+
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -207,14 +606,23 @@ function updateExamViewBounds(): void {
   });
 }
 
+function triggerQuitFromUrl(session: SebSession): void {
+  if (!session.quitUrlConfirm) {
+    authorizedQuitApp();
+    return;
+  }
+  pendingQuitUrlConfirm = true;
+  sendShellState();
+  if (shellLoaded && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("request-quit-confirm");
+  }
+}
+
 function wireExamViewEvents(webContents: WebContents): void {
   const syncState = () => sendShellState();
 
-  pluginManager?.attachWebContents(webContents, () => {
-    if (!examView) return { x: 0, y: 0 };
-    const b = examView.getBounds();
-    return { x: b.x, y: b.y };
-  });
+  attachWebContentsSecurity(webContents);
+
   webContents.on("did-start-loading", syncState);
   webContents.on("did-stop-loading", syncState);
   webContents.on("did-navigate", syncState);
@@ -222,7 +630,61 @@ function wireExamViewEvents(webContents: WebContents): void {
   webContents.on("page-title-updated", syncState);
   webContents.on("render-process-gone", syncState);
 
+  const handleNavigationGuard = (event: { preventDefault: () => void }, url: string) => {
+    const sebSession = appState.getSession();
+    if (!sebSession) return;
+
+    if (matchesQuitUrl(url, sebSession.quitUrl)) {
+      event.preventDefault();
+      triggerQuitFromUrl(sebSession);
+      return;
+    }
+
+    if (url.startsWith("file://") && !isLocalExamTarget(sebSession.startUrl)) {
+      event.preventDefault();
+      sendToast("Opening local files is not permitted during an exam.");
+      return;
+    }
+
+    if (
+      sebSession.urlFilterEnable &&
+      sebSession.urlFilterRules.length > 0 &&
+      !isUrlAllowed(url, sebSession.urlFilterRules, sebSession.quitUrl)
+    ) {
+      event.preventDefault();
+      sendToast("Navigation blocked by exam URL filter.");
+    }
+  };
+
+  webContents.on("will-navigate", handleNavigationGuard);
+  webContents.on("will-redirect", handleNavigationGuard);
+
   webContents.setWindowOpenHandler(({ url }) => {
+    const sebSession = appState.getSession();
+    if (sebSession && matchesQuitUrl(url, sebSession.quitUrl)) {
+      setImmediate(() => triggerQuitFromUrl(sebSession));
+      return { action: "deny" };
+    }
+
+    if (sebSession && sebSession.newBrowserWindowByLinkPolicy === 0) {
+      sendToast("Opening new windows is blocked by exam settings.");
+      return { action: "deny" };
+    }
+
+    if (
+      sebSession &&
+      sebSession.urlFilterEnable &&
+      sebSession.urlFilterRules.length > 0 &&
+      !isUrlAllowed(url, sebSession.urlFilterRules, sebSession.quitUrl)
+    ) {
+      sendToast("Navigation blocked by exam URL filter.");
+      return { action: "deny" };
+    }
+
+    if (url.startsWith("file://") && !isLocalExamTarget(sebSession?.startUrl)) {
+      return { action: "deny" };
+    }
+
     setImmediate(() => {
       if (!examView || examView.webContents.isDestroyed()) return;
       examView.webContents.loadURL(url).catch((err: Error) => {
@@ -236,37 +698,30 @@ function wireExamViewEvents(webContents: WebContents): void {
 
 function ensureExamView(): WebContentsView {
   if (examView) {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (!mainWindow.contentView.children.includes(examView)) {
-        mainWindow.contentView.addChildView(examView);
-      }
-      updateExamViewBounds();
-    }
+    syncExamViewVisibility();
     return examView;
   }
 
+  // Uses Electron's default persistent session so SSO logins and cookies survive across launches.
   examView = new WebContentsView({
     webPreferences: {
-      preload: path.join(app.getAppPath(), "dist-electron/cursorPreload.js"),
+      preload: path.join(app.getAppPath(), "dist-electron/spoofPreload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      devTools: false,
     },
   });
 
-  installSebHeaders(examView.webContents);
+  installSebSessionHooks(examView.webContents);
   // setUserAgent also fixes navigator.userAgent inside the page, which the
-  // header rewrite in installSebHeaders cannot reach.
+  // header rewrite in installSebSessionHooks cannot reach.
   const effectiveUa = appState.getSession()?.userAgent || (SHOULD_SPOOF_WINDOWS_UA ? SPOOF_UA : null);
   if (effectiveUa) {
     examView.webContents.setUserAgent(effectiveUa);
   }
   wireExamViewEvents(examView.webContents);
-
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.contentView.addChildView(examView);
-    updateExamViewBounds();
-  }
+  syncExamViewVisibility();
 
   return examView;
 }
@@ -325,8 +780,8 @@ function buildShellState(): ShellState {
     sebSession.quitPassword.length > 0
   );
   const allowQuit = sebSession ? !!sebSession.allowQuit : true;
-  const requiresQuitPassword = examActive && hasQuitPassword;
-  const quitEnabled = examActive ? allowQuit || requiresQuitPassword : true;
+  const requiresQuitPassword = examActive && hasQuitPassword && !pendingQuitUrlConfirm;
+  const quitEnabled = examActive ? allowQuit || hasQuitPassword || pendingQuitUrlConfirm : true;
 
   return {
     examActive,
@@ -340,6 +795,10 @@ function buildShellState(): ShellState {
     allowQuit,
     requiresQuitPassword,
     quitEnabled,
+    allowReload: sebSession ? sebSession.browserWindowAllowReload : true,
+    showReloadButton: sebSession ? sebSession.showReloadButton : true,
+    allowBackForward: sebSession ? sebSession.allowBrowsingBackForward : false,
+    lockState: computeActiveLockOverlay(),
   };
 }
 
@@ -350,6 +809,10 @@ function sendShellState(): void {
 }
 
 async function loadExamTarget(target: string, isLocalFile = false): Promise<void> {
+  const session = appState.getSession();
+  if (session) {
+    engageExamLockdown(session);
+  }
   const view = ensureExamView();
 
   if (isLocalFile) {
@@ -382,7 +845,7 @@ async function runShellAction(action: ShellAction): Promise<ShellState> {
   const webContents = getExamWebContents();
   const sebSession = appState.getSession();
 
-  if (!webContents) {
+  if (!webContents || computeActiveLockOverlay() !== null) {
     return buildShellState();
   }
 
@@ -393,109 +856,23 @@ async function runShellAction(action: ShellAction): Promise<ShellState> {
       }
       break;
     case "go-back":
-      navigateBack(webContents);
+      if (!sebSession || sebSession.allowBrowsingBackForward) {
+        navigateBack(webContents);
+      }
       break;
     case "go-forward":
-      navigateForward(webContents);
+      if (!sebSession || sebSession.allowBrowsingBackForward) {
+        navigateForward(webContents);
+      }
       break;
     case "reload":
-      webContents.reload();
+      if (!sebSession || sebSession.browserWindowAllowReload) {
+        webContents.reload();
+      }
       break;
   }
 
   return buildShellState();
-}
-
-let pluginManager: PluginManager | null = null;
-let overlayManager: OverlayManager | null = null;
-const pluginSharedState = new Map<string, unknown>();
-
-async function capturePagePng(rect?: PluginRect): Promise<Buffer> {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    throw new Error("Window is not ready");
-  }
-
-  const baseImg = await mainWindow.webContents.capturePage();
-  const baseSize = baseImg.getSize();
-  const [contentW, contentH] = mainWindow.getContentSize();
-  let fullImage = baseImg;
-
-  if (examView && examView.webContents && !examView.webContents.isDestroyed()) {
-    const viewImg = await examView.webContents.capturePage();
-    const viewSize = viewImg.getSize();
-    const composited = compositeBgra(
-      baseImg.toBitmap(),
-      baseSize,
-      viewImg.toBitmap(),
-      viewSize,
-      { width: contentW, height: contentH },
-      examView.getBounds(),
-    );
-    fullImage = nativeImage.createFromBitmap(composited, baseSize);
-  }
-
-  if (rect) {
-    const crop = scaleAndClampRect(rect, { width: contentW, height: contentH }, baseSize);
-    return fullImage.crop(crop).toPNG();
-  }
-
-  return fullImage.toPNG();
-}
-
-function initPlugins(): void {
-  overlayManager = new OverlayManager(
-    () => mainWindow,
-    path.join(app.getAppPath(), "dist-electron/cursorPreload.js"),
-  );
-
-  const pluginDirs = process.env.SEB_PLUGINS_DIR
-    ? [process.env.SEB_PLUGINS_DIR]
-    : [
-        path.join(app.getAppPath(), "plugins"),
-        path.join(app.getPath("appData"), "Safe Exam Browser", "plugins"),
-        path.join(app.getPath("userData"), "plugins"),
-      ];
-
-  pluginManager = new PluginManager({
-    pluginDirs,
-    createContext: (keybind, pluginName, cursor) => ({
-      keybind,
-      cursor,
-      shared: pluginSharedState,
-      captureScreenshot: capturePagePng,
-      renderOverlay: async (options) => {
-        if (overlayManager) {
-          await overlayManager.show(options, cursor);
-        }
-      },
-      clearOverlay: () => {
-        overlayManager?.clear();
-      },
-      addMarker: async (pos) => {
-        if (overlayManager) {
-          await overlayManager.addMarker(pos);
-        }
-      },
-      clearMarkers: () => {
-        overlayManager?.clearMarkers();
-      },
-      getPicturesDir: () => app.getPath("pictures") || app.getPath("downloads") || os.homedir(),
-      getDownloadsDir: () => app.getPath("downloads") || os.homedir(),
-      getUserDataDir: () => app.getPath("userData"),
-      log: (...args: unknown[]) => console.log(`[SEB:${pluginName}]`, ...args),
-    }),
-    onDot: (event) => {
-      if (shellLoaded && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("plugin-dot", event);
-      }
-    },
-  });
-
-  const loaded = pluginManager.loadPlugins();
-  console.log(
-    `[SEB:plugins] Loaded ${loaded.length} plugin(s):`,
-    loaded.map((p) => `${p.id} (${p.plugin.keybind})`).join(", ") || "none",
-  );
 }
 
 function getSebPrefix(buffer: Buffer): string {
@@ -528,13 +905,15 @@ function handleServerInstruction(instruction: ServerInstruction): void {
   switch (name) {
     case INSTRUCTION_QUIT:
       console.log("[SEB] SEB Server requested termination - quitting.");
-      setImmediate(() => app.quit());
+      setImmediate(() => authorizedQuitApp());
       break;
     case INSTRUCTION_LOCK_SCREEN:
-      console.warn(
-        "[SEB] SEB Server lock-screen instruction received (lock-screen UI not implemented on Linux):",
-        attrs.message || "",
-      );
+      serverLockMessage =
+        typeof attrs.message === "string" && attrs.message.trim().length > 0
+          ? attrs.message.trim()
+          : "This exam session has been locked by the exam server.";
+      syncExamViewVisibility();
+      sendShellState();
       break;
     case INSTRUCTION_NOTIFICATION_CONFIRM:
       break;
@@ -743,18 +1122,60 @@ ipcMain.handle("log", (_, msg: string) => {
   console.log("[SEB]", msg);
 });
 
+ipcMain.handle("set-overlay-visible", (_, visible: boolean) => {
+  rendererOverlayVisible = !!visible;
+  if (!rendererOverlayVisible && pendingQuitUrlConfirm) {
+    pendingQuitUrlConfirm = false;
+    sendShellState();
+  }
+  syncExamViewVisibility();
+});
+
+ipcMain.handle("return-to-exam", () => {
+  focusLost = false;
+  reassertKioskWindow();
+  syncExamViewVisibility();
+  sendShellState();
+});
+
+ipcMain.handle("unlock-server-lock", (_, password: string) => {
+  const sebSession = appState.getSession();
+  const hasPassword = !!(sebSession?.quitPassword && sebSession.quitPassword.length > 0);
+  if (!hasPassword) {
+    serverLockMessage = null;
+    syncExamViewVisibility();
+    sendShellState();
+    return true;
+  }
+  if (!password) return false;
+  const hash = crypto.createHash("sha256").update(password).digest("hex");
+  if (hash === sebSession!.quitPassword) {
+    serverLockMessage = null;
+    syncExamViewVisibility();
+    sendShellState();
+    return true;
+  }
+  return false;
+});
+
 ipcMain.handle("try-quit", (_, password: string) => {
   const sebSession = appState.getSession();
   const examActive = !!getExamWebContents();
 
   if (!sebSession || !examActive) {
-    app.quit();
+    authorizedQuitApp();
+    return true;
+  }
+
+  if (pendingQuitUrlConfirm) {
+    pendingQuitUrlConfirm = false;
+    authorizedQuitApp();
     return true;
   }
 
   if (!sebSession.quitPassword || sebSession.quitPassword.length === 0) {
     if (sebSession.allowQuit) {
-      app.quit();
+      authorizedQuitApp();
       return true;
     }
     return false;
@@ -764,7 +1185,7 @@ ipcMain.handle("try-quit", (_, password: string) => {
 
   const hash = crypto.createHash("sha256").update(password).digest("hex");
   if (hash === sebSession.quitPassword) {
-    app.quit();
+    authorizedQuitApp();
     return true;
   }
   return false;
@@ -817,8 +1238,33 @@ ipcMain.handle("import-seb-config", async (): Promise<ActionResult> => {
   }
 });
 
+app.on("second-instance", (_event, argv) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  if (!lockdownActive) {
+    const sebArg = argv.find((arg) => arg.endsWith(".seb"));
+    if (sebArg) {
+      loadSessionFromConfigPath(sebArg)
+        .then((session) => {
+          if (session.startUrl) {
+            launchExamTarget(session.startUrl, isLocalExamTarget(session.startUrl));
+          }
+        })
+        .catch((err: Error) => {
+          dialog.showErrorBox("SEB Config Error", err.message);
+        });
+    }
+  }
+});
+
 app.whenReady().then(async () => {
-  initPlugins();
+  Menu.setApplicationMenu(null);
+  if (SHOULD_SPOOF_WINDOWS_UA) {
+    app.userAgentFallback = SPOOF_UA;
+  }
 
   let startUrl: string | null = null;
   let hasConfig = false;
@@ -845,8 +1291,16 @@ app.whenReady().then(async () => {
   createMainWindow();
 });
 
-app.on("before-quit", () => {
-  overlayManager?.dispose();
+app.on("will-quit", () => {
+  releaseExamLockdown();
+});
+
+app.on("before-quit", (event) => {
+  if (lockdownActive && !authorizedQuit) {
+    event.preventDefault();
+    return;
+  }
+  releaseExamLockdown();
   clearServerPingTimer();
   if (sebServerClient) {
     sebServerClient.disconnect().catch((err: Error) => {
@@ -857,18 +1311,7 @@ app.on("before-quit", () => {
 });
 
 app.on("window-all-closed", () => {
-  app.quit();
-});
-
-app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    const session = appState.getSession();
-    if (session && session.startUrl) {
-      pendingStartupTarget = {
-        url: session.startUrl,
-        isLocalFile: isLocalExamTarget(session.startUrl),
-      };
-    }
-    createMainWindow();
+  if (!lockdownActive || authorizedQuit) {
+    app.quit();
   }
 });

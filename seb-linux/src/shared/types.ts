@@ -1,5 +1,13 @@
 export type ShellAction = "go-home" | "go-back" | "go-forward" | "reload";
 
+export interface LockOverlayState {
+  kind: "display-violation" | "focus-lost" | "server-lock";
+  title: string;
+  message: string;
+  canReturnToExam?: boolean;
+  requiresPasswordUnlock?: boolean;
+}
+
 export interface ShellState {
   examActive: boolean;
   url: string;
@@ -12,6 +20,10 @@ export interface ShellState {
   allowQuit: boolean;
   requiresQuitPassword: boolean;
   quitEnabled: boolean;
+  allowReload: boolean;
+  showReloadButton: boolean;
+  allowBackForward: boolean;
+  lockState: LockOverlayState | null;
 }
 
 export interface JoinExamPayload {
@@ -42,81 +54,19 @@ export interface SebServerInfo {
   machineName: string;
 }
 
-export interface PluginDotEvent {
-  color: string;
-  durationMs: number;
-}
-
-export interface PluginCursorPosition {
-  x: number;
-  y: number;
-}
-
-export interface PluginRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface PluginRenderOptions {
-  text?: string;
-  html?: string;
-  position?: "cursor" | "custom";
-  x?: number;
-  y?: number;
-  offsetX?: number;
-  offsetY?: number;
-  width?: number;
-  height?: number;
-  dismissOn?: "cursor-move" | "timeout" | "manual";
-  clearMarkersOnDismiss?: boolean;
-  durationMs?: number;
-}
-
-export interface SebPluginRunResult {
-  showDot?: boolean;
-  dotColor?: string;
-  dotDurationMs?: number;
-  render?: PluginRenderOptions;
-}
-
-export interface SebPluginContext {
-  keybind: string;
-  cursor: PluginCursorPosition | null;
-  shared: Map<string, unknown>;
-  captureScreenshot: (rect?: PluginRect) => Promise<Buffer>;
-  renderOverlay: (options: PluginRenderOptions) => Promise<void>;
-  clearOverlay: () => void;
-  addMarker: (pos: PluginCursorPosition) => Promise<void>;
-  clearMarkers: () => void;
-  getPicturesDir: () => string;
-  getDownloadsDir: () => string;
-  getUserDataDir: () => string;
-  log: (...args: unknown[]) => void;
-}
-
-export interface SebPlugin {
-  name?: string;
-  keybind: string;
-  order?: number;
-  showDot?: boolean;
-  dotColor?: string;
-  dotDurationMs?: number;
-  run: (
-    ctx: SebPluginContext,
-  ) => Promise<SebPluginRunResult | void> | SebPluginRunResult | void;
-}
-
 export interface SebApi {
   getUrl: () => Promise<string>;
   onUrlUpdate: (cb: (url: string) => void) => () => void;
   getShellState: () => Promise<ShellState>;
   onShellState: (cb: (state: ShellState) => void) => () => void;
-  onPluginDot: (cb: (event: PluginDotEvent) => void) => () => void;
+  onToast: (cb: (message: string) => void) => () => void;
+  onRequestQuitConfirm: (cb: () => void) => () => void;
   runShellAction: (action: ShellAction) => Promise<ShellState>;
   sendLog: (msg: string) => Promise<void>;
   tryQuit: (password: string) => Promise<boolean>;
+  unlockServerLock: (password: string) => Promise<boolean>;
+  returnToExam: () => Promise<void>;
+  setOverlayVisible: (visible: boolean) => Promise<void>;
   getConfigKey: () => Promise<string | null>;
   getBrowserExamKey: () => Promise<string | null>;
   submitJoinExam: (data: JoinExamPayload) => Promise<ActionResult>;
