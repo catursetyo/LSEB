@@ -2,7 +2,7 @@
 
 **LSEB (Linux Totally Safe Exam Browser)** is a Linux-dedicated, lockdown-enforced Safe Exam Browser built with Electron, React, TypeScript, and Bun.
 
-Originally forked from NSEB (which patched SEB to enable window switching and cheating plugins), LSEB removes all cheating tools, bypasses, and Windows/macOS targets to restore genuine Safe Exam Browser lockdown behavior on Linux — while intentionally retaining **Windows User-Agent and platform spoofing** so Linux students can take exams on LMS/exam portals that only allow Windows SEB clients.
+LSEB removes all cheating tools, bypasses, and Windows/macOS targets to restore genuine Safe Exam Browser lockdown behavior on Linux.
 
 ## Features
 
